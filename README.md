@@ -54,7 +54,12 @@ The UI runs the judge in the background and only reads the result files, so it a
 | | `pair` | one image, A (left) and B (right): no multi-image order effect; left / right is still swapped by the second order |
 | `--score` | `words` (default) | the verdict word per order; both orders agree -> that verdict, else equal |
 | | `probs` | the probabilities of better / worse / equal per order (logprobs at the verdict token) as log-odds L = ln P(better) - ln P(worse) of the first one (log-odds keep differences when P(better) saturates near 1 in both orders); pref = (L1 - L2) / 2 > 0: a is better; a constant position bias cancels; \|pref\| <= `--margin` (0.25) -> equal. "1st better" in the UI stays the raw, uncorrected answer; "orders agree" is measured after removing the data version's mean L (chance: 50 %) |
+| `--views` | `all` (default) | each prediction as its three projections stacked (xy above xz above yz) |
+| | `one` | a single projection per pair, the same in both orders; the pairs of a group are spread evenly over xy / xz / yz (stored in plan.json). The UI adds a per-view table: which projection lets the judge tell the predictions apart |
+| | `xy` / `xz` / `yz` | always this projection |
 | `--reason` | off / on | one or two sentences on the differences, then `Verdict: ` and the name of the better one (`A` / `B`, or `1` / `2`) or `equal`; stored as better / worse / equal about the first one. (A bare `better` after a comparison came out for whichever one the reasoning favoured.) |
+
+The system prompt describes what is shown: the layout, the views and the panel type of the export (alpha composite: colour = depth; MIP: grey maximum intensity projection, read from the export's manifest).
 
 What the UI shows to judge a setup: "1st better" vs "worse" over the single calls (equal shares: no position bias),
 "orders agree" (consistent verdicts, equal / equal included), "agree on a winner" (both orders pick the same prediction:

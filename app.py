@@ -16,7 +16,7 @@ import streamlit as st
 from vlm_ab import stats
 from vlm_ab.client import Server
 from vlm_ab.exports import TESTS, find_exports, load
-from vlm_ab.judge import LAYOUTS, NAMES, SCORES, Run, compose, prompts, run_all, settings_of, side_by_side
+from vlm_ab.judge import LAYOUTS, NAMES, PANEL_VIEWS, SCORES, VIEWS, Run, compose, prompts, run_all, settings_of, side_by_side
 
 st.set_page_config(page_title="VLM A/B judge", layout="wide")
 
@@ -26,7 +26,7 @@ def jobs() -> dict:
     return {}                                                        # (export, run) -> job dict (thread, stop, error, ...)
 
 
-def start(ex, run_name, url, n, scale, conc, grammar, rater, layout, score, reason, margin):
+def start(ex, run_name, url, n, scale, conc, grammar, rater, layout, score, reason, margin, views):
     key = (ex.name, run_name)
     job = jobs().get(key)
     if job and job["thread"].is_alive():
@@ -34,7 +34,7 @@ def start(ex, run_name, url, n, scale, conc, grammar, rater, layout, score, reas
     server = Server(url, grammar=grammar)
     props = server.check()                                           # raises: shown below
     run = Run(ex, run_name)
-    plan = run.prepare(n, settings_of(server, props, scale, layout, score, reason, margin, ex.panels))
+    plan = run.prepare(n, settings_of(server, props, scale, layout, score, reason, margin, ex.panels, views))
     todo = run.tasks(plan)
     job = dict(stop=threading.Event(), error=None, done=0, todo=len(todo), rater=rater)
 
@@ -78,15 +78,18 @@ with st.sidebar:
     c = st.columns(2)
     reason = c[0].toggle("reason first", False, help="one or two sentences on the differences, then 'Verdict: <word>'")
     margin = c[1].number_input("margin (probs)", 0.0, 5.0, 0.25, 0.05, disabled=score != "probs", help="|pref| (log-odds) up to this -> equal")
+    views = st.selectbox("views", VIEWS, format_func=lambda v: {"all": "all three, stacked", "one": "one per pair (xy / xz / yz evenly)"}.get(v, f"always {v}"),
+                         help="what each comparison shows: the three projections of a prediction stacked, or a single one -- "
+                              "one per pair: the same view in both orders, the views spread evenly over the pairs")
     grammar = st.toggle("constrain the reply (grammar)", True, help="only better / worse / equal (after the reasoning) can be generated")
-    st.caption("a run keeps its settings: other layout / score / reason / scale / prompt -> another run name")
+    st.caption("a run keeps its settings: other layout / score / reason / views / scale / prompt -> another run name")
     job = jobs().get((ex.name, run_name))
     running = bool(job and job["thread"].is_alive())
     st.session_state["was_running"] = running                     # (the live view reruns the page when it ends)
     c = st.columns(2)
     if c[0].button("start", type="primary", disabled=running, width="stretch"):
         try:
-            start(ex, run_name, url, int(n), int(scale), int(conc), grammar, rater, layout, score, reason, float(margin)); st.rerun()
+            start(ex, run_name, url, int(n), int(scale), int(conc), grammar, rater, layout, score, reason, float(margin), views); st.rerun()
         except Exception as e:                                       # connection, settings mismatch: say so
             st.error(f"{type(e).__name__}: {e}")
     if c[1].button("stop", disabled=not running, width="stretch", help="ends after the requests in flight"):
@@ -98,7 +101,10 @@ with st.sidebar:
         except Exception as e:
             st.error(f"{type(e).__name__}: {e}")
     with st.expander("prompt"):
-        s_, q_ = prompts(layout, reason, ex.panels)
+        pv = "xy" if views == "one" else views
+        if views == "one":
+            st.caption("one per pair: the view sentence changes with the pair's view (shown: xy)")
+        s_, q_ = prompts(layout, reason, ex.panels, pv)
         st.text(s_ + "\n\n" + q_)
 
 
@@ -121,17 +127,18 @@ def live():
     if not js:
         st.info("no judgements yet: start a run"); return
     rs = run.settings() or {}
-    lay, sc = rs.get("layout", "separate"), rs.get("score", "words")
+    lay, sc, vw = rs.get("layout", "separate"), rs.get("score", "words"), rs.get("views", "all")
     first_name = NAMES[lay][0]
-    st.caption(f"settings: layout {lay} · score {sc} · reason {'on' if rs.get('reason') else 'off'} · upscale {rs.get('scale')}"
+    st.caption(f"settings: layout {lay} · score {sc} · views {vw} · reason {'on' if rs.get('reason') else 'off'} · upscale {rs.get('scale')}"
                + (f" · margin {rs.get('margin')}" if sc == "probs" else "") + f" · model {rs.get('model')}")
     last = js[-1]; g = ex.groups[last["group"]]
     pr = last.get("probs")
-    st.markdown(f"**last call** · {g.data_version} · {g.sample} · `{last['verdict']}` for {first_name}"
+    lv = last.get("view", "all")
+    st.markdown(f"**last call** · {g.data_version} · {g.sample} · {lv} · `{last['verdict']}` for {first_name}"
                 + (f" · p(better / worse / equal) {pr['better']:.2f} / {pr['worse']:.2f} / {pr['equal']:.2f} (mass {pr['mass']:.2f})" if pr else "")
                 + f" · {last['seconds']:.1f} s")
     st.caption(f"1st = {ex.label(last['first'])} · 2nd = {ex.label(last['second'])} · raw: {last['raw']}")
-    i1, i2 = compose(g.images[last["first"]], 1), compose(g.images[last["second"]], 1)
+    i1, i2 = compose(g.images[last["first"]], 1, view=lv), compose(g.images[last["second"]], 1, view=lv)
     if lay == "pair":                                                # what the model sees
         st.image(side_by_side(i1, i2), width="stretch")
     else:
@@ -155,14 +162,21 @@ def live():
                                                               "over both orders; cancelled in pref")
     else:
         m[6].metric("s / call", f"{cs['seconds']:.1f}")
+    pct = ("1st better", "equal", "orders agree", "chance", "± (95 %)", "agree on a winner")
     bv = stats.by_version(js, votes, lambda gid: ex.groups[gid].data_version, sc)
     if len(bv):
         st.markdown("**per data version** · orders agree well above *chance* (a judge answering at random with the same "
                     "answer shares) = the judge sees differences there; ± = the 95 % interval of the agreement")
-        pct = [c_ for c_ in ("1st better", "equal", "orders agree", "chance", "± (95 %)", "agree on a winner") if c_ in bv]
-        st.dataframe(bv.style.format({**{c_: "{:.0%}" for c_ in pct}, **{c_: "{:+.2f}" if c_ == "position bias" else "{:.2f}"
+        st.dataframe(bv.style.format({**{c_: "{:.0%}" for c_ in pct if c_ in bv}, **{c_: "{:+.2f}" if c_ == "position bias" else "{:.2f}"
                                                                          for c_ in ("mean |pref|", "position bias") if c_ in bv}},
                                      na_rep="--"), hide_index=True, width="stretch")
+    if vw == "one":
+        bw = stats.by_key(js, votes, lambda r: r["view"], sc, "view")
+        if len(bw):
+            st.markdown("**per view** · which projection lets the judge tell the predictions apart (all data versions)")
+            st.dataframe(bw.style.format({**{c_: "{:.0%}" for c_ in pct if c_ in bw}, **{c_: "{:+.2f}" if c_ == "position bias" else "{:.2f}"
+                                                                                       for c_ in ("mean |pref|", "position bias") if c_ in bw}},
+                                         na_rep="--"), hide_index=True, width="stretch")
     c = st.columns([2, 3])
     with c[0]:
         st.markdown("**standings** (combined votes" + (", by model)" if ex.key else ", by item id: add the key for model names)"))
@@ -172,10 +186,12 @@ def live():
         st.markdown("**latest calls**")
         t = pd.DataFrame(js[-200:][::-1])
         t["data version"] = t["group"].map(lambda x: ex.groups[x].data_version)
+        if "view" in t:
+            t["view"] = t["view"].fillna("all")
         t["1"] = t["first"].map(ex.label); t["2"] = t["second"].map(ex.label)
         if "probs" in t:
             t["p better / worse / equal"] = t["probs"].map(lambda p: f"{p['better']:.2f} / {p['worse']:.2f} / {p['equal']:.2f}" if isinstance(p, dict) else "")
-        st.dataframe(t[[c_ for c_ in ("time", "data version", "1", "2", "verdict", "p better / worse / equal", "raw", "seconds") if c_ in t]],
+        st.dataframe(t[[c_ for c_ in ("time", "data version", "view", "1", "2", "verdict", "p better / worse / equal", "raw", "seconds") if c_ in t]],
                      hide_index=True, width="stretch", height=420)
     st.download_button("votes.csv (for the viewer's import)", votes[["a", "b", "winner", "rater", "time", "comment"]].to_csv(index=False),
                        f"{ex.name}_{run_name}_votes.csv", "text/csv", disabled=not len(votes))

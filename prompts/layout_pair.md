@@ -1,1 +1,1 @@
-They come as one image with two columns: prediction A on the left, prediction B on the right, separated by a white bar and labelled at the top. Each column shows three projections of one 3-D vessel map, stacked from top to bottom: the en-face view (looking down onto the skin surface), then two side views (depth increases downwards). Rows side by side show the same view.
+They come as one image with two columns: prediction A on the left, prediction B on the right, separated by a white bar and labelled at the top. Each column shows {views}

@@ -29,21 +29,27 @@ def pair_stats(votes: pd.DataFrame) -> dict:
 
 
 def by_version(judgements: list[dict], votes: pd.DataFrame, version_of, score: str = "words") -> pd.DataFrame:
+    """Per data version (version_of: group -> version), see by_key."""
+    return by_key(judgements, votes, lambda r: version_of(r["group"]), score, "data version")
+
+
+def by_key(judgements: list[dict], votes: pd.DataFrame, key_of, score: str = "words", name: str = "data version") -> pd.DataFrame:
     """Per data version: calls, the share of '1st better' among them, pairs judged in both orders, how often the orders
     agree / agree on a winner (with a 95 % interval), the agreement a judge without information would reach with the same
-    answer shares (chance), and with --score probs the mean |pref| and the mean position bias. version_of: group -> version."""
+    answer shares (chance), and with --score probs the mean |pref| and the mean position bias. key_of: a judgement or a
+    vote row (both have group and view) -> the row of the table (data version, view, ...)."""
     if not judgements:
         return pd.DataFrame()
-    j = pd.DataFrame(dict(version=[version_of(x["group"]) for x in judgements], word=[word_of(x, score) for x in judgements]))
+    j = pd.DataFrame(dict(version=[key_of({"view": "all", **x}) for x in judgements], word=[word_of(x, score) for x in judgements]))
     rows = []
     for ver, d in j.groupby("version", sort=False):
         valid = d[d["word"] != "invalid"]["word"].value_counts(normalize=True)
         pb, pw, pe = (float(valid.get(w, 0.0)) for w in ("better", "worse", "equal"))
-        v = votes[votes["group"].map(version_of) == ver] if len(votes) else votes
+        v = votes[votes.apply(key_of, axis=1) == ver] if len(votes) else votes
         n = len(v)
         agree = float(v["agree"].mean()) if n else None
         dec = float(v["decisive"].mean()) if n else None
-        row = {"data version": ver, "calls": len(d), "1st better": float((d["word"] == "better").mean()),
+        row = {name: ver, "calls": len(d), "1st better": float((d["word"] == "better").mean()),
                "equal": float((d["word"] == "equal").mean()), "pairs": n, "orders agree": agree,
                # the orders agree when they give opposite words (a first: better, b first: worse, or the other way round)
                # or both say equal: a judge answering at random with these shares reaches 2 P(better) P(worse) + P(equal)^2
