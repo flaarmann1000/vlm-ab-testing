@@ -5,12 +5,22 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
+import re
 import time
 import urllib.error
 import urllib.request
 
 VERDICTS = ("better", "worse", "equal")
-GRAMMAR = 'root ::= "better" | "worse" | "equal"'                 # llama.cpp GBNF: the reply can only be one of the three
+MARK = "Verdict:"
+# llama.cpp GBNF: the reply is one of the three words, or (reason) one line of reasoning, then "Verdict: <word>"
+GRAMMAR_WORD = 'root ::= "better" | "worse" | "equal"'
+GRAMMAR_REASON = 'root ::= [^\\n]+ "\\n' + MARK + ' " ("better" | "worse" | "equal")'
+
+
+def image_url(im) -> str:
+    buf = io.BytesIO(); im.save(buf, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 class Server:
@@ -37,20 +47,19 @@ class Server:
             raise RuntimeError(f"llama-server at {self.url} has no vision (start it with the model's --mmproj)")
         return props
 
-    def judge(self, system: str, question: str, img1, img2, max_tokens: int = 8) -> tuple[str, str, float]:
-        """Two PIL images -> (verdict better | worse | equal | invalid, raw reply, seconds). 'better' = image 1 is better."""
-        def url(im):
-            buf = io.BytesIO(); im.save(buf, "PNG")
-            return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-        body = dict(messages=[dict(role="system", content=system),
-                              dict(role="user", content=[dict(type="text", text="Prediction 1:"),
-                                                         dict(type="image_url", image_url=dict(url=url(img1))),
-                                                         dict(type="text", text="Prediction 2:"),
-                                                         dict(type="image_url", image_url=dict(url=url(img2))),
-                                                         dict(type="text", text=question)])],
-                    temperature=0.0, max_tokens=max_tokens, stream=False)
+    def ask(self, system: str, parts: list, reason: bool = False, probs: bool = False) -> dict:
+        """parts: text strings and PIL images, in order -> dict(verdict, raw, probs, seconds). verdict: better | worse |
+        equal | invalid (never guessed); probs (probs=True): the model's probabilities of the three words at the verdict
+        position, renormalised, + 'mass' (their share before renormalising), or None when none of them was among the
+        top candidates."""
+        content = [dict(type="text", text=p) if isinstance(p, str) else dict(type="image_url", image_url=dict(url=image_url(p)))
+                   for p in parts]
+        body = dict(messages=[dict(role="system", content=system), dict(role="user", content=content)],
+                    temperature=0.0, max_tokens=400 if reason else 8, stream=False)
         if self.grammar:
-            body["grammar"] = GRAMMAR
+            body["grammar"] = GRAMMAR_REASON if reason else GRAMMAR_WORD
+        if probs:
+            body.update(logprobs=True, top_logprobs=20)               # pre-grammar probabilities (llama-server default)
         req = urllib.request.Request(self.url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         t0 = time.time()
@@ -59,12 +68,54 @@ class Server:
                 out = json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"llama-server: HTTP {e.code}: {e.read().decode(errors='replace')[:500]}") from e
-        raw = (out["choices"][0]["message"].get("content") or "").strip()
-        return parse(raw), raw, time.time() - t0
+        ch = out["choices"][0]
+        raw = (ch["message"].get("content") or "").strip()
+        p = None
+        if probs:
+            toks = (ch.get("logprobs") or {}).get("content")
+            if not toks:
+                raise RuntimeError("llama-server returned no logprobs (needs a build with OpenAI-style logprobs / top_logprobs)")
+            p = verdict_probs(toks, reason)
+        return dict(verdict=parse(raw, reason), raw=raw, probs=p, seconds=round(time.time() - t0, 2))
 
 
-def parse(raw: str) -> str:
-    """The first of better / worse / equal in the reply; 'invalid' if none (never guessed)."""
+def parse(raw: str, reason: bool = False) -> str:
+    """The verdict word: after the last 'Verdict:' (reason) or the first of the three words; 'invalid' if none."""
     low = raw.lower()
-    hits = sorted((low.find(v), v) for v in VERDICTS if v in low)
-    return hits[0][1] if hits else "invalid"
+    if reason:
+        i = low.rfind(MARK.lower())
+        if i < 0:
+            return "invalid"
+        low = low[i + len(MARK):]
+    m = re.search(r"\b(better|worse|equal)\b", low)
+    return m.group(1) if m else "invalid"
+
+
+def verdict_probs(toks: list[dict], reason: bool) -> dict | None:
+    """The token where the verdict word starts (the first token, or the one after 'Verdict:') -> the probabilities of
+    better / worse / equal among its top candidates (a candidate counts for a word it starts, case-insensitive)."""
+    pos = 0
+    if reason:
+        text, pos = "", None
+        for i, t in enumerate(toks):
+            if text.rstrip().endswith(MARK):
+                pos = i; break
+            text += t["token"]
+        if pos is None:
+            return None
+    while pos < len(toks) and not toks[pos]["token"].strip():         # a lone space token before the word
+        pos += 1
+    if pos >= len(toks):
+        return None
+    mass = {v: 0.0 for v in VERDICTS}
+    for c in toks[pos].get("top_logprobs") or []:
+        w = c["token"].strip().lower()
+        if len(w) < 2:
+            continue
+        for v in VERDICTS:
+            if v.startswith(w) or w.startswith(v):
+                mass[v] += math.exp(c["logprob"]); break
+    tot = sum(mass.values())
+    if tot <= 0:
+        return None
+    return {**{v: mass[v] / tot for v in VERDICTS}, "mass": tot}

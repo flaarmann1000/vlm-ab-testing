@@ -40,10 +40,25 @@ The UI runs the judge in the background and only reads the result files, so it a
 - Per group (one data version x sample; only items of one group are comparable) `--pairs-per-group` pairs, balanced so
   every prediction appears about equally often. More pairs later: rerun with a larger number; judged pairs are kept.
 - Each prediction is one image: the top view (xy) above the two side views (xz, yz), upscaled by `--scale` (nearest).
-- Every pair is judged in both orders; the model answers `better` / `worse` / `equal` for Prediction 1 (constrained by a
-  grammar, `--no-grammar` to switch that off; a reply without one of the words is recorded as `invalid`, never guessed).
-  Both orders agree: that verdict; they disagree: `equal`.
-- The prompt: `prompts/system.md` (what the images show, what "better" means) and `prompts/question.md`.
+- Every pair is judged in both orders (first = a, then first = b); the model says `better` / `worse` / `equal` for the
+  first one (constrained by a grammar, `--no-grammar` to switch that off; a reply without one of the words is recorded
+  as `invalid`, never guessed).
+- The prompt: `prompts/system.md` (what "better" means), `prompts/layout_*.md` (what the image shows),
+  `prompts/question.md` / `question_reason.md`.
+
+### Options (each combination is its own `--run`)
+
+| option | values | what it does |
+|---|---|---|
+| `--layout` | `separate` (default) | two images, "Prediction 1" and "Prediction 2" |
+| | `pair` | one image, A (left) and B (right): no multi-image order effect; left / right is still swapped by the second order |
+| `--score` | `words` (default) | the verdict word per order; both orders agree -> that verdict, else equal |
+| | `probs` | the probabilities of better / worse / equal per order (logprobs at the verdict token); pref = ((P1(better) - P1(worse)) - (P2(better) - P2(worse))) / 2 > 0: a is better; a constant position bias cancels; \|pref\| <= `--margin` (0.1) -> equal |
+| `--reason` | off / on | one or two sentences on the differences, then `Verdict: <word>` |
+
+What the UI shows to judge a setup: "1st better" vs "worse" over the single calls (equal shares: no position bias),
+"orders agree" (consistent verdicts, equal / equal included), "agree on a winner" (both orders pick the same prediction:
+the pairs that carry information), and with `probs` the mean |pref| and the mean position bias.
 
 ## Results
 

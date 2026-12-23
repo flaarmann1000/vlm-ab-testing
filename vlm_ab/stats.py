@@ -1,25 +1,31 @@
-"""Summaries of a run: position bias of the single calls, order agreement, standings / Elo of the combined votes."""
+"""Summaries of a run: position bias of the single calls, order agreement, standings of the combined votes."""
 from __future__ import annotations
 
 import pandas as pd
 
+from .judge import word_of
 
-def call_stats(judgements: list[dict]) -> dict:
-    """Over the single calls: how often Prediction 1 was called better / worse / equal (a judge without position bias
-    says better as often as worse), invalid replies, mean seconds."""
+
+def call_stats(judgements: list[dict], score: str = "words") -> dict:
+    """Over the single calls: how often the first prediction was called better / worse / equal (the most probable word
+    with --score probs; no position bias: better as often as worse), invalid replies, mean seconds."""
     if not judgements:
         return {}
-    j = pd.DataFrame(judgements)
-    share = j["verdict"].value_counts(normalize=True)
-    return dict(calls=len(j), **{f"{v}": float(share.get(v, 0.0)) for v in ("better", "worse", "equal", "invalid")},
-                seconds=float(j["seconds"].mean()))
+    w = pd.Series([word_of(j, score) for j in judgements])
+    share = w.value_counts(normalize=True)
+    return dict(calls=len(w), **{v: float(share.get(v, 0.0)) for v in ("better", "worse", "equal", "invalid")},
+                seconds=float(pd.Series([j["seconds"] for j in judgements]).mean()))
 
 
-def agreement(votes: pd.DataFrame) -> float | None:
-    """The share of pairs whose two orders agree (a consistent judge: high)."""
+def pair_stats(votes: pd.DataFrame) -> dict:
+    """Over the pairs judged in both orders: agree (consistent verdicts, equal / equal included), decisive (both orders
+    pick the same winner), and with --score probs the mean |pref| and the mean position bias."""
     if not len(votes):
-        return None
-    return float((~votes["comment"].str.endswith("(orders disagree)")).mean())
+        return {}
+    out = dict(pairs=len(votes), agree=float(votes["agree"].mean()), decisive=float(votes["decisive"].mean()))
+    if votes["pref"].notna().any():
+        out.update(pref_abs=float(votes["pref"].abs().mean()), bias=float(votes["bias"].mean()))
+    return out
 
 
 def elo(votes: pd.DataFrame, name=lambda i: i, k: float = 24.0, start: float = 1500.0) -> pd.DataFrame:

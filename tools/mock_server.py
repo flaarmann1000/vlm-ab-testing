@@ -1,8 +1,9 @@
 """A stand-in for llama-server to test the pipeline without a model: /health, /props, /v1/chat/completions. It checks
-the request like the real server would need it (two decodable images, the grammar) and answers a random verdict, with a
-built-in position bias so the UI's bias numbers have something to show.
+the request like the real server would need it (decodable images) and answers a random verdict with a built-in position
+bias (the first prediction is called worse more often), in the requested form: one word or reasoning + "Verdict: <word>"
+(when the grammar asks for it), with OpenAI-style logprobs / top_logprobs when asked.
 
-    python tools/mock_server.py --port 8080 [--delay 0.5]
+    python tools/mock_server.py --port 8090 [--delay 0.3]
 """
 from __future__ import annotations
 
@@ -10,11 +11,14 @@ import argparse
 import base64
 import io
 import json
+import math
 import random
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from PIL import Image
+
+WORDS = ("better", "worse", "equal")
 
 
 def make_handler(delay: float):
@@ -35,15 +39,23 @@ def make_handler(delay: float):
             if self.path != "/v1/chat/completions":
                 return self._send(404, {"error": "not found"})
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            parts = body["messages"][-1]["content"]
-            imgs = [p["image_url"]["url"] for p in parts if p.get("type") == "image_url"]
-            if len(imgs) != 2:
-                return self._send(400, {"error": f"expected 2 images, got {len(imgs)}"})
+            imgs = [p["image_url"]["url"] for p in body["messages"][-1]["content"] if p.get("type") == "image_url"]
+            if len(imgs) not in (1, 2):
+                return self._send(400, {"error": f"expected 1 or 2 images, got {len(imgs)}"})
             for u in imgs:
                 Image.open(io.BytesIO(base64.b64decode(u.split(",", 1)[1]))).verify()
             time.sleep(delay)
-            v = random.choices(["better", "worse", "equal"], [0.5, 0.35, 0.15])[0]
-            self._send(200, {"choices": [{"message": {"role": "assistant", "content": v}}]})
+            raw = [random.random() * w for w in (0.6, 1.4, 0.4)]         # position bias: 'worse' favoured
+            p = {w: r / sum(raw) for w, r in zip(WORDS, raw)}
+            word = max(p, key=p.get)
+            reason = "Verdict" in (body.get("grammar") or "")
+            pieces = (["The left one has more fragmented vessels.", "\n", "Verdict", ":", " "] if reason else []) + [word]
+            toks = [dict(token=t, logprob=0.0, top_logprobs=[]) for t in pieces]
+            toks[-1] = dict(token=word, logprob=math.log(p[word]),
+                            top_logprobs=[dict(token=w, logprob=math.log(p[w])) for w in WORDS] + [dict(token="The", logprob=-9.0)])
+            msg = {"role": "assistant", "content": "".join(pieces)}
+            ch = {"message": msg, **({"logprobs": {"content": toks}} if body.get("logprobs") else {})}
+            self._send(200, {"choices": [ch]})
 
         def log_message(self, *a):
             pass
@@ -51,9 +63,9 @@ def make_handler(delay: float):
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser()
-    p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--delay", type=float, default=0.3)
-    a = p.parse_args()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--delay", type=float, default=0.3)
+    a = ap.parse_args()
     print(f"mock llama-server on 127.0.0.1:{a.port}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(a.delay)).serve_forever()

@@ -1,0 +1,1 @@
+Compare {first} with {second}. In one or two sentences on a single line, name the main differences in vessel quality. Then, on a new line, write "Verdict: " followed by exactly one word: better, worse or equal ({first} compared with {second}).

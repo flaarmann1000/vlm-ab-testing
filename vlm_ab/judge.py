@@ -1,17 +1,25 @@
 """Automated A/B judging of a saftview A/B export with a vision LLM on llama-server.
 
 Per group (data version x sample) N pairs of items are drawn, balanced so every item appears about equally often; every
-pair is judged in both orders (Prediction 1 = a, then = b). The judge answers better / worse / equal for Prediction 1.
-Combined: both orders agree -> that verdict; they disagree -> equal (the position decided it, not the images).
+pair is judged in both orders (first = a, then first = b). The judge says better / worse / equal for the first one.
 
-    data/ab_results/<export>/<run>/run.json          settings of the run (a different prompt / scale / model needs a new --run)
+Options (all part of a run's settings: another combination needs another --run):
+  --layout separate   two images, "Prediction 1" and "Prediction 2"
+           pair       one image, A (left) | B (right): no multi-image order effect, left / right is still swapped
+  --score  words      the verdict word per order; both orders agree -> that verdict, else equal
+           probs      the model's probabilities of better / worse / equal per order (logprobs);
+                      pref = ((P1(better) - P1(worse)) - (P2(better) - P2(worse))) / 2 in [-1, 1] (> 0: a is better):
+                      a constant position bias cancels; |pref| <= --margin -> equal
+  --reason            one or two sentences on the differences first, then "Verdict: <word>"
+
+    data/ab_results/<export>/<run>/run.json          the settings of the run
     data/ab_results/<export>/<run>/plan.json         the pairs per group (growing N keeps the pairs judged so far)
-    data/ab_results/<export>/<run>/judgements.jsonl  one line per call: pair, order, verdict, raw reply, seconds
+    data/ab_results/<export>/<run>/judgements.jsonl  one line per call: pair, order, verdict, probabilities, raw reply, seconds
     data/ab_results/<export>/<run>/votes.csv         combined votes in the viewer's import format (a, b, winner, rater, time, comment)
 
 Resumable: a rerun skips every (pair, order) already in judgements.jsonl.
 
-    python -m vlm_ab.judge data/ab_tests/ab_261223-104516 --pairs-per-group 30
+    python -m vlm_ab.judge data/ab_tests/ab_261223-104516 --pairs-per-group 30 --layout pair --score probs --run pair-probs
 """
 from __future__ import annotations
 
@@ -26,23 +34,31 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from .client import Server
 from .exports import RESULTS, Export, load
 
 PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
+LAYOUTS, SCORES = ("separate", "pair"), ("words", "probs")
+NAMES = {"separate": ("Prediction 1", "Prediction 2"), "pair": ("A (left)", "B (right)")}
 WINNER = {"better": "A", "worse": "B", "equal": "tie"}             # verdict of the order a-b -> viewer winner
+FLIP = {"A": "B", "B": "A", "tie": "tie"}
 
 
-def prompts() -> tuple[str, str]:
-    return (PROMPTS / "system.md").read_text(encoding="utf-8").strip(), (PROMPTS / "question.md").read_text(encoding="utf-8").strip()
+def prompts(layout: str = "separate", reason: bool = False) -> tuple[str, str]:
+    """(system, question) with the layout's description and the names of the two predictions filled in."""
+    rd = lambda n: (PROMPTS / n).read_text(encoding="utf-8").strip()
+    first, second = NAMES[layout]
+    system = rd("system.md").replace("{layout}", rd(f"layout_{layout}.md"))
+    question = rd("question_reason.md" if reason else "question.md").replace("{first}", first).replace("{second}", second)
+    return system, question
 
 
 # ------------------------------------------------------------------------------------------------- images
 def compose(paths: dict[str, Path], scale: int = 2, gap: int = 6) -> Image.Image:
-    """One image per prediction: the top view (xy) above the two side views (xz, yz), scaled up by an integer factor
-    (nearest: no smoothing of thin vessels); the vision encoder sees small panels as few tokens."""
+    """One prediction: the top view (xy) above the two side views (xz, yz), scaled up by an integer factor (nearest: no
+    smoothing of thin vessels); the vision encoder sees small panels as few tokens."""
     ims = [Image.open(paths[v]).convert("RGB") for v in ("xy", "xz", "yz")]
     if scale != 1:
         ims = [im.resize((im.width * scale, im.height * scale), Image.NEAREST) for im in ims]
@@ -51,6 +67,28 @@ def compose(paths: dict[str, Path], scale: int = 2, gap: int = 6) -> Image.Image
     for im in ims:
         out.paste(im, (0, y)); y += im.height + gap
     return out
+
+
+def side_by_side(left: Image.Image, right: Image.Image, labels=("A", "B"), gap: int = 24) -> Image.Image:
+    """Two predictions in one image, labelled at the top, a white bar between them."""
+    size = max(18, left.width // 12)
+    try:
+        font = ImageFont.load_default(size=size)
+    except TypeError:                                              # Pillow < 10.1: fixed-size font
+        font = ImageFont.load_default()
+    head = size + 12
+    out = Image.new("RGB", (left.width + gap + right.width, head + max(left.height, right.height)), (255, 255, 255))
+    out.paste(left, (0, head)); out.paste(right, (left.width + gap, head))
+    d = ImageDraw.Draw(out)
+    for x0, w, lab in ((0, left.width, labels[0]), (left.width + gap, right.width, labels[1])):
+        d.text((x0 + w // 2, head // 2), lab, fill=(0, 0, 0), font=font, anchor="mm")
+    return out
+
+
+def parts_of(layout: str, im1: Image.Image, im2: Image.Image, question: str) -> list:
+    if layout == "pair":
+        return [side_by_side(im1, im2), question]
+    return ["Prediction 1:", im1, "Prediction 2:", im2, question]
 
 
 # ------------------------------------------------------------------------------------------------- plan
@@ -68,6 +106,14 @@ def plan_pairs(items: list[str], n: int, have: list[list[str]], rng: random.Rand
         a, b = free.pop(k)
         pairs.append([a, b]); cnt[a] += 1; cnt[b] += 1
     return pairs
+
+
+def word_of(j: dict, score: str) -> str:
+    """The verdict of one call: the word, or (probs) the most probable word."""
+    if score == "probs":
+        p = j.get("probs")
+        return max(("better", "worse", "equal"), key=lambda v: p[v]) if p else "invalid"
+    return j["verdict"]
 
 
 class Run:
@@ -128,38 +174,58 @@ class Run:
 
     # -- results
     def votes(self, judgements: list[dict] | None = None, rater: str = "vlm") -> pd.DataFrame:
-        """Pairs with both orders judged (valid) -> viewer votes; a-b as planned."""
+        """Pairs with both orders judged (valid) -> votes (a-b as planned) + the per-pair diagnostics: agree (the two
+        orders' verdicts are consistent), decisive (they agree on a winner), pref / bias (probs)."""
+        s = self.settings() or {}
+        score = s.get("score", "words")
+        margin = float(s["margin"]) if score == "probs" else None
         js = self.load_judgements() if judgements is None else judgements
         by = {(j["group"], j["first"], j["second"]): j for j in js}
         rows = []
         for gid, pairs in sorted(self.load_plan().items()):
             for a, b in pairs:
                 j1, j2 = by.get((gid, a, b)), by.get((gid, b, a))
-                if not j1 or not j2 or "invalid" in (j1["verdict"], j2["verdict"]):
+                if not j1 or not j2:
                     continue
-                w1 = WINNER[j1["verdict"]]
-                w2 = {"A": "B", "B": "A", "tie": "tie"}[WINNER[j2["verdict"]]]   # b first: better = b wins
-                rows.append(dict(a=a, b=b, winner=w1 if w1 == w2 else "tie", rater=rater, group=gid,
-                                 time=max(j1["time"], j2["time"]),
-                                 comment=f"1={a}: {j1['verdict']}; 1={b}: {j2['verdict']}" + ("" if w1 == w2 else " (orders disagree)")))
-        return pd.DataFrame(rows, columns=["a", "b", "winner", "rater", "group", "time", "comment"])
+                v1, v2 = word_of(j1, score), word_of(j2, score)
+                if "invalid" in (v1, v2):
+                    continue
+                w1, w2 = WINNER[v1], FLIP[WINNER[v2]]                  # b first: better = b wins
+                row = dict(a=a, b=b, rater=rater, group=gid, time=max(j1["time"], j2["time"]), agree=w1 == w2,
+                           decisive=w1 == w2 and w1 != "tie", pref=None, bias=None)
+                if score == "probs":
+                    d1 = j1["probs"]["better"] - j1["probs"]["worse"]; d2 = j2["probs"]["better"] - j2["probs"]["worse"]
+                    pref, bias = (d1 - d2) / 2, (d1 + d2) / 2
+                    row.update(winner="A" if pref > margin else "B" if pref < -margin else "tie", pref=pref, bias=bias,
+                               comment=f"pref {pref:+.3f} (a better > 0), position bias {bias:+.3f}; words: {v1} / {v2}")
+                else:
+                    row.update(winner=w1 if w1 == w2 else "tie",
+                               comment=f"1={a}: {v1}; 1={b}: {v2}" + ("" if w1 == w2 else " (orders disagree)"))
+                rows.append(row)
+        return pd.DataFrame(rows, columns=["a", "b", "winner", "rater", "group", "time", "comment", "agree", "decisive", "pref", "bias"])
 
     def write_votes(self, rater: str) -> Path:
         p = self.dir / "votes.csv"
-        self.votes(rater=rater).drop(columns="group").to_csv(p, index=False)
+        self.votes(rater=rater)[["a", "b", "winner", "rater", "time", "comment"]].to_csv(p, index=False)
         return p
 
 
-def settings_of(server: Server, props: dict, scale: int, system: str, question: str) -> dict:
+def settings_of(server: Server, props: dict, scale: int, layout: str, score: str, reason: bool, margin: float) -> dict:
+    if layout not in LAYOUTS or score not in SCORES:
+        raise ValueError(f"layout {layout!r} / score {score!r}: one of {LAYOUTS} / {SCORES}")
+    system, question = prompts(layout, reason)
     model = props.get("model_path") or (props.get("default_generation_settings") or {}).get("model") or "?"
-    return dict(server=server.url, model=Path(str(model)).name, scale=scale, grammar=server.grammar,
+    return dict(server=server.url, model=Path(str(model)).name, scale=scale, grammar=server.grammar, layout=layout,
+                score=score, reason=reason, margin=margin if score == "probs" else None,
                 prompt=hashlib.sha1((system + "\n---\n" + question).encode()).hexdigest()[:12])
 
 
-def run_all(run: Run, server: Server, tasks, scale: int, concurrency: int = 1, stop: threading.Event | None = None,
-            on_result=None) -> int:
-    """Judge the tasks (resumable); -> number judged. stop: set it to end after the calls in flight."""
-    system, question = prompts()
+def run_all(run: Run, server: Server, tasks, stop: threading.Event | None = None, concurrency: int = 1, on_result=None) -> int:
+    """Judge the tasks with the run's settings (resumable); -> number judged. stop: set it to end after the calls in flight."""
+    s = run.settings()
+    if s is None:
+        raise ValueError(f"{run.dir}: no run.json -- Run.prepare first")
+    system, question = prompts(s["layout"], s["reason"])
     ex = run.export
 
     def one(t):
@@ -167,9 +233,9 @@ def run_all(run: Run, server: Server, tasks, scale: int, concurrency: int = 1, s
             return None
         gid, first, second = t
         g = ex.groups[gid]
-        verdict, raw, sec = server.judge(system, question, compose(g.images[first], scale), compose(g.images[second], scale))
-        rec = dict(group=gid, first=first, second=second, verdict=verdict, raw=raw, seconds=round(sec, 2),
-                   time=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        r = server.ask(system, parts_of(s["layout"], compose(g.images[first], s["scale"]), compose(g.images[second], s["scale"]), question),
+                       reason=s["reason"], probs=s["score"] == "probs")
+        rec = dict(group=gid, first=first, second=second, **r, time=time.strftime("%Y-%m-%dT%H:%M:%S"))
         run.append(rec)
         if on_result:
             on_result(rec)
@@ -186,20 +252,23 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("export", help="an export folder data/ab_tests/ab_<time> (with manifest.json)")
     p.add_argument("--pairs-per-group", type=int, default=30, help="pairs per data version x sample (each judged twice)")
-    p.add_argument("--run", default="default", help="results subfolder; other prompt / scale / model -> another name")
+    p.add_argument("--run", default="default", help="results subfolder; other settings -> another name")
     p.add_argument("--server", default="http://127.0.0.1:8080")
+    p.add_argument("--layout", choices=LAYOUTS, default="separate")
+    p.add_argument("--score", choices=SCORES, default="words")
+    p.add_argument("--reason", action="store_true", help="a short comparison before the verdict")
+    p.add_argument("--margin", type=float, default=0.1, help="--score probs: |pref| up to this -> equal")
     p.add_argument("--scale", type=int, default=2, help="integer upscaling of the panels before they go to the model")
     p.add_argument("--concurrency", type=int, default=1, help="parallel requests (llama-server -np slots)")
-    p.add_argument("--no-grammar", action="store_true", help="do not constrain the reply to better / worse / equal")
+    p.add_argument("--no-grammar", action="store_true", help="do not constrain the reply")
     p.add_argument("--rater", default="qwen3-vl-8b", help="the rater name in votes.csv (the user of the votes in the viewer)")
     p.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
     ex = load(a.export)
     server = Server(a.server, grammar=not a.no_grammar)
     props = server.check()
-    system, question = prompts()
     run = Run(ex, a.run)
-    plan = run.prepare(a.pairs_per_group, settings_of(server, props, a.scale, system, question), a.seed)
+    plan = run.prepare(a.pairs_per_group, settings_of(server, props, a.scale, a.layout, a.score, a.reason, a.margin), a.seed)
     todo = run.tasks(plan)
     n_pairs = sum(len(v) for v in plan.values())
     print(f"{ex.name}: {len(ex.groups)} groups, {n_pairs} pairs, {2 * n_pairs - len(todo)} of {2 * n_pairs} calls done, "
@@ -207,10 +276,12 @@ def main():
     t0 = time.time()
 
     def show(rec):
-        print(f"  {rec['group']} {rec['first']} vs {rec['second']}: {rec['verdict']:<7} ({rec['seconds']:.1f} s)"
-              + ("" if rec["verdict"] != "invalid" else f"  raw: {rec['raw']!r}"), flush=True)
+        pr = rec.get("probs")
+        print(f"  {rec['group']} {rec['first']} vs {rec['second']}: {rec['verdict']:<7}"
+              + (f" p(b/w/e) {pr['better']:.2f}/{pr['worse']:.2f}/{pr['equal']:.2f}" if pr else "")
+              + f" ({rec['seconds']:.1f} s)" + ("" if rec["verdict"] != "invalid" else f"  raw: {rec['raw']!r}"), flush=True)
     try:
-        n = run_all(run, server, todo, a.scale, a.concurrency, on_result=show)
+        n = run_all(run, server, todo, concurrency=a.concurrency, on_result=show)
     finally:
         vp = run.write_votes(a.rater)
         print(f"votes: {vp} ({len(pd.read_csv(vp))} pairs) | {time.time() - t0:.0f} s")

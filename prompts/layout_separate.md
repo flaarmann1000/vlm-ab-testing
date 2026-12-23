@@ -1,0 +1,1 @@
+They come as two images, Prediction 1 and Prediction 2. Each image shows three projections of one 3-D vessel map, stacked from top to bottom: the en-face view (looking down onto the skin surface), then two side views (depth increases downwards).
