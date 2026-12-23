@@ -153,6 +153,14 @@ def live():
         m[7].metric("position bias", f"{ps['bias']:+.2f}", help="probs: mean P(better) - P(worse) of the first one over both orders; cancelled in pref")
     else:
         m[6].metric("s / call", f"{cs['seconds']:.1f}")
+    bv = stats.by_version(js, votes, lambda gid: ex.groups[gid].data_version, sc)
+    if len(bv):
+        st.markdown("**per data version** · orders agree well above *chance* (a judge answering at random with the same "
+                    "answer shares) = the judge sees differences there; ± = the 95 % interval of the agreement")
+        pct = [c_ for c_ in ("1st better", "equal", "orders agree", "chance", "± (95 %)", "agree on a winner") if c_ in bv]
+        st.dataframe(bv.style.format({**{c_: "{:.0%}" for c_ in pct}, **{c_: "{:+.2f}" if c_ == "position bias" else "{:.2f}"
+                                                                         for c_ in ("mean |pref|", "position bias") if c_ in bv}},
+                                     na_rep="--"), hide_index=True, width="stretch")
     c = st.columns([2, 3])
     with c[0]:
         st.markdown("**standings** (combined votes" + (", by model)" if ex.key else ", by item id: add the key for model names)"))
