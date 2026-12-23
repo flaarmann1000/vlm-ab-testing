@@ -48,11 +48,14 @@ def make_handler(delay: float):
             raw = [random.random() * w for w in (0.6, 1.4, 0.4)]         # position bias: 'worse' favoured
             p = {w: r / sum(raw) for w, r in zip(WORDS, raw)}
             word = max(p, key=p.get)
-            reason = "Verdict" in (body.get("grammar") or "")
-            pieces = (["The left one has more fragmented vessels.", "\n", "Verdict", ":", " "] if reason else []) + [word]
+            gr = body.get("grammar") or ""
+            reason = "Verdict" in gr
+            # reason: the grammar's names of the two predictions ("A" / "B" or "1" / "2") stand for better / worse
+            names = dict(zip(WORDS, ("A", "B", "equal") if '"A"' in gr else ("1", "2", "equal"))) if reason else dict(zip(WORDS, WORDS))
+            pieces = (["The left one has more fragmented vessels.", "\n", "Verdict", ":", " "] if reason else []) + [names[word]]
             toks = [dict(token=t, logprob=0.0, top_logprobs=[]) for t in pieces]
-            toks[-1] = dict(token=word, logprob=math.log(p[word]),
-                            top_logprobs=[dict(token=w, logprob=math.log(p[w])) for w in WORDS] + [dict(token="The", logprob=-9.0)])
+            toks[-1] = dict(token=names[word], logprob=math.log(p[word]),
+                            top_logprobs=[dict(token=names[w], logprob=math.log(p[w])) for w in WORDS] + [dict(token="The", logprob=-9.0)])
             msg = {"role": "assistant", "content": "".join(pieces)}
             ch = {"message": msg, **({"logprobs": {"content": toks}} if body.get("logprobs") else {})}
             self._send(200, {"choices": [ch]})

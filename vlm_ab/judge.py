@@ -10,7 +10,9 @@ Options (all part of a run's settings: another combination needs another --run):
            probs      the model's probabilities of better / worse / equal per order (logprobs);
                       pref = ((P1(better) - P1(worse)) - (P2(better) - P2(worse))) / 2 in [-1, 1] (> 0: a is better):
                       a constant position bias cancels; |pref| <= --margin -> equal
-  --reason            one or two sentences on the differences first, then "Verdict: <word>"
+  --reason            one or two sentences on the differences first, then "Verdict: " and the name of the better one
+                      (A / B, or 1 / 2) or equal -- after a comparison, a bare "better" came out for whichever one the
+                      reasoning favoured; stored as better / worse / equal about the first one like the other modes
 
     data/ab_results/<export>/<run>/run.json          the settings of the run
     data/ab_results/<export>/<run>/plan.json         the pairs per group (growing N keeps the pairs judged so far)
@@ -42,6 +44,7 @@ from .exports import RESULTS, Export, load
 PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
 LAYOUTS, SCORES = ("separate", "pair"), ("words", "probs")
 NAMES = {"separate": ("Prediction 1", "Prediction 2"), "pair": ("A (left)", "B (right)")}
+LABELS = {"separate": ("1", "2"), "pair": ("A", "B")}               # --reason: the verdict names the better one
 WINNER = {"better": "A", "worse": "B", "equal": "tie"}             # verdict of the order a-b -> viewer winner
 FLIP = {"A": "B", "B": "A", "tie": "tie"}
 
@@ -52,6 +55,7 @@ def prompts(layout: str = "separate", reason: bool = False) -> tuple[str, str]:
     first, second = NAMES[layout]
     system = rd("system.md").replace("{layout}", rd(f"layout_{layout}.md"))
     question = rd("question_reason.md" if reason else "question.md").replace("{first}", first).replace("{second}", second)
+    question = question.replace("{first_label}", LABELS[layout][0]).replace("{second_label}", LABELS[layout][1])
     return system, question
 
 
@@ -234,7 +238,7 @@ def run_all(run: Run, server: Server, tasks, stop: threading.Event | None = None
         gid, first, second = t
         g = ex.groups[gid]
         r = server.ask(system, parts_of(s["layout"], compose(g.images[first], s["scale"]), compose(g.images[second], s["scale"]), question),
-                       reason=s["reason"], probs=s["score"] == "probs")
+                       reason=s["reason"], probs=s["score"] == "probs", labels=LABELS[s["layout"]])
         rec = dict(group=gid, first=first, second=second, **r, time=time.strftime("%Y-%m-%dT%H:%M:%S"))
         run.append(rec)
         if on_result:

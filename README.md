@@ -54,7 +54,7 @@ The UI runs the judge in the background and only reads the result files, so it a
 | | `pair` | one image, A (left) and B (right): no multi-image order effect; left / right is still swapped by the second order |
 | `--score` | `words` (default) | the verdict word per order; both orders agree -> that verdict, else equal |
 | | `probs` | the probabilities of better / worse / equal per order (logprobs at the verdict token); pref = ((P1(better) - P1(worse)) - (P2(better) - P2(worse))) / 2 > 0: a is better; a constant position bias cancels; \|pref\| <= `--margin` (0.1) -> equal |
-| `--reason` | off / on | one or two sentences on the differences, then `Verdict: <word>` |
+| `--reason` | off / on | one or two sentences on the differences, then `Verdict: ` and the name of the better one (`A` / `B`, or `1` / `2`) or `equal`; stored as better / worse / equal about the first one. (A bare `better` after a comparison came out for whichever one the reasoning favoured.) |
 
 What the UI shows to judge a setup: "1st better" vs "worse" over the single calls (equal shares: no position bias),
 "orders agree" (consistent verdicts, equal / equal included), "agree on a winner" (both orders pick the same prediction:
