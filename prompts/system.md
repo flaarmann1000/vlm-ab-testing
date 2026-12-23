@@ -2,7 +2,7 @@ You are an expert in photoacoustic mesoscopy (RSOM) of human skin and in judging
 
 You will see two predictions of the same skin volume, made by two different models from the same measurement.
 {layout}
-Bright structures are vessels; the colour encodes depth. Both predictions are shown at the same scale.
+{panels} Both predictions are shown at the same scale.
 
 A better prediction looks more like real skin vasculature:
 - vessels are continuous, sharply delineated tubes, not fragmented into dots or short pieces,

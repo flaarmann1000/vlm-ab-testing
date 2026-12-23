@@ -26,6 +26,9 @@ class Group:
     images: dict[str, dict[str, Path]] = field(repr=False)        # item id -> view -> png
 
 
+RENDER_MODES = {"alpha composite": "alpha", "maximum intensity projection": "mip"}     # manifest render.mode -> panels
+
+
 @dataclass
 class Export:
     folder: Path
@@ -42,6 +45,14 @@ class Export:
 
     def __post_init__(self):
         self.item_group = {i: g.group for g in self.groups.values() for i in g.items}
+
+    @property
+    def panels(self) -> str:
+        """alpha | mip, from the manifest's render mode (exports before the MIP option are alpha composites)"""
+        m = self.render.get("mode")
+        if m not in RENDER_MODES:
+            raise ValueError(f"{self.folder}: unknown render mode {m!r} in manifest.json (one of {', '.join(RENDER_MODES)})")
+        return RENDER_MODES[m]
 
     def label(self, item: str) -> str:
         """the model label when the key is there, else the id"""

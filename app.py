@@ -34,7 +34,7 @@ def start(ex, run_name, url, n, scale, conc, grammar, rater, layout, score, reas
     server = Server(url, grammar=grammar)
     props = server.check()                                           # raises: shown below
     run = Run(ex, run_name)
-    plan = run.prepare(n, settings_of(server, props, scale, layout, score, reason, margin))
+    plan = run.prepare(n, settings_of(server, props, scale, layout, score, reason, margin, ex.panels))
     todo = run.tasks(plan)
     job = dict(stop=threading.Event(), error=None, done=0, todo=len(todo), rater=rater)
 
@@ -98,7 +98,7 @@ with st.sidebar:
         except Exception as e:
             st.error(f"{type(e).__name__}: {e}")
     with st.expander("prompt"):
-        s_, q_ = prompts(layout, reason)
+        s_, q_ = prompts(layout, reason, ex.panels)
         st.text(s_ + "\n\n" + q_)
 
 

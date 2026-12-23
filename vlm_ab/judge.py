@@ -52,11 +52,12 @@ WINNER = {"better": "A", "worse": "B", "equal": "tie"}             # verdict of 
 FLIP = {"A": "B", "B": "A", "tie": "tie"}
 
 
-def prompts(layout: str = "separate", reason: bool = False) -> tuple[str, str]:
-    """(system, question) with the layout's description and the names of the two predictions filled in."""
+def prompts(layout: str = "separate", reason: bool = False, panels: str = "alpha") -> tuple[str, str]:
+    """(system, question) with the layout's and the panels' (alpha | mip) description and the names of the two predictions
+    filled in."""
     rd = lambda n: (PROMPTS / n).read_text(encoding="utf-8").strip()
     first, second = NAMES[layout]
-    system = rd("system.md").replace("{layout}", rd(f"layout_{layout}.md"))
+    system = rd("system.md").replace("{layout}", rd(f"layout_{layout}.md")).replace("{panels}", rd(f"panels_{panels}.md"))
     question = rd("question_reason.md" if reason else "question.md").replace("{first}", first).replace("{second}", second)
     question = question.replace("{first_label}", LABELS[layout][0]).replace("{second_label}", LABELS[layout][1])
     return system, question
@@ -231,10 +232,11 @@ class Run:
         return p
 
 
-def settings_of(server: Server, props: dict, scale: int, layout: str, score: str, reason: bool, margin: float) -> dict:
+def settings_of(server: Server, props: dict, scale: int, layout: str, score: str, reason: bool, margin: float,
+                panels: str) -> dict:
     if layout not in LAYOUTS or score not in SCORES:
         raise ValueError(f"layout {layout!r} / score {score!r}: one of {LAYOUTS} / {SCORES}")
-    system, question = prompts(layout, reason)
+    system, question = prompts(layout, reason, panels)
     model = props.get("model_path") or (props.get("default_generation_settings") or {}).get("model") or "?"
     return dict(server=server.url, model=Path(str(model)).name, scale=scale, grammar=server.grammar, layout=layout,
                 score=score, reason=reason, margin=margin if score == "probs" else None,
@@ -246,7 +248,7 @@ def run_all(run: Run, server: Server, tasks, stop: threading.Event | None = None
     s = run.settings()
     if s is None:
         raise ValueError(f"{run.dir}: no run.json -- Run.prepare first")
-    system, question = prompts(s["layout"], s["reason"])
+    system, question = prompts(s["layout"], s["reason"], run.export.panels)
     ex = run.export
 
     def one(t):
@@ -289,7 +291,7 @@ def main():
     server = Server(a.server, grammar=not a.no_grammar)
     props = server.check()
     run = Run(ex, a.run)
-    plan = run.prepare(a.pairs_per_group, settings_of(server, props, a.scale, a.layout, a.score, a.reason, a.margin), a.seed)
+    plan = run.prepare(a.pairs_per_group, settings_of(server, props, a.scale, a.layout, a.score, a.reason, a.margin, ex.panels), a.seed)
     todo = run.tasks(plan)
     n_pairs = sum(len(v) for v in plan.values())
     print(f"{ex.name}: {len(ex.groups)} groups, {n_pairs} pairs, {2 * n_pairs - len(todo)} of {2 * n_pairs} calls done, "
