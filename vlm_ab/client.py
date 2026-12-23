@@ -134,7 +134,14 @@ def verdict_probs(toks: list[dict], reason: bool, labels: tuple[str, str] | None
         for ans, v in voc.items():
             if w == ans or (len(ans) > 1 and len(w) >= 2 and (ans.startswith(w) or w.startswith(ans))):
                 mass[v] += math.exp(c["logprob"]); break
-    tot = sum(mass.values())
-    if tot <= 0:
+    if sum(mass.values()) <= 0:
         return None
-    return {**{v: mass[v] / tot for v in VERDICTS}, "mass": tot}
+    # an answer that is not among the top candidates gets the smallest listed probability (an upper bound of its own):
+    # the log-odds stay finite and on the cautious side
+    floor = min(math.exp(c["logprob"]) for c in toks[pos]["top_logprobs"])
+    floored = [v for v in VERDICTS if mass[v] == 0.0]
+    for v in floored:
+        mass[v] = floor
+    tot = sum(mass.values())
+    return {**{v: mass[v] / tot for v in VERDICTS}, "mass": tot, "logodds": math.log(mass["better"]) - math.log(mass["worse"]),
+            "floored": floored}

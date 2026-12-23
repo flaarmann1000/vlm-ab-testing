@@ -7,9 +7,11 @@ Options (all part of a run's settings: another combination needs another --run):
   --layout separate   two images, "Prediction 1" and "Prediction 2"
            pair       one image, A (left) | B (right): no multi-image order effect, left / right is still swapped
   --score  words      the verdict word per order; both orders agree -> that verdict, else equal
-           probs      the model's probabilities of better / worse / equal per order (logprobs);
-                      pref = ((P1(better) - P1(worse)) - (P2(better) - P2(worse))) / 2 in [-1, 1] (> 0: a is better):
-                      a constant position bias cancels; |pref| <= --margin -> equal
+           probs      the model's probabilities of better / worse / equal per order (logprobs), as log-odds
+                      L = ln P(better) - ln P(worse) of the first one (log-odds: a saturated P(better) ~ 0.99 in both
+                      orders still keeps the differences); pref = (L1 - L2) / 2 (> 0: a is better): a constant position
+                      bias cancels; |pref| <= --margin -> equal. The orders agree when both lie on the same side of the
+                      data version's mean L (the position bias), i.e. after removing it
   --reason            one or two sentences on the differences first, then "Verdict: " and the name of the better one
                       (A / B, or 1 / 2) or equal -- after a comparison, a bare "better" came out for whichever one the
                       reasoning favoured; stored as better / worse / equal about the first one like the other modes
@@ -29,6 +31,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
 import random
 import threading
 import time
@@ -112,6 +115,13 @@ def plan_pairs(items: list[str], n: int, have: list[list[str]], rng: random.Rand
     return pairs
 
 
+def logodds(p: dict) -> float:
+    """ln P(better) - ln P(worse) of a call (older records without it: from the renormalised probabilities)."""
+    if "logodds" in p:
+        return float(p["logodds"])
+    return math.log(max(p["better"], 1e-6)) - math.log(max(p["worse"], 1e-6))
+
+
 def word_of(j: dict, score: str) -> str:
     """The verdict of one call: the word, or (probs) the most probable word."""
     if score == "probs":
@@ -185,6 +195,10 @@ class Run:
         margin = float(s["margin"]) if score == "probs" else None
         js = self.load_judgements() if judgements is None else judgements
         by = {(j["group"], j["first"], j["second"]): j for j in js}
+        ver = lambda gid: self.export.groups[gid].data_version
+        if score == "probs":                                       # the position bias per data version: the mean L of all calls
+            ls = pd.DataFrame([dict(v=ver(j["group"]), L=logodds(j["probs"])) for j in js if j.get("probs")])
+            bias_of = ls.groupby("v")["L"].mean().to_dict() if len(ls) else {}
         rows = []
         for gid, pairs in sorted(self.load_plan().items()):
             for a, b in pairs:
@@ -192,16 +206,19 @@ class Run:
                 if not j1 or not j2:
                     continue
                 v1, v2 = word_of(j1, score), word_of(j2, score)
-                if "invalid" in (v1, v2):
+                if "invalid" in (v1, v2) or (score == "probs" and not (j1.get("probs") and j2.get("probs"))):
                     continue
                 w1, w2 = WINNER[v1], FLIP[WINNER[v2]]                  # b first: better = b wins
                 row = dict(a=a, b=b, rater=rater, group=gid, time=max(j1["time"], j2["time"]), agree=w1 == w2,
                            decisive=w1 == w2 and w1 != "tie", pref=None, bias=None)
                 if score == "probs":
-                    d1 = j1["probs"]["better"] - j1["probs"]["worse"]; d2 = j2["probs"]["better"] - j2["probs"]["worse"]
-                    pref, bias = (d1 - d2) / 2, (d1 + d2) / 2
+                    l1, l2 = logodds(j1["probs"]), logodds(j2["probs"])
+                    pref, bias = (l1 - l2) / 2, (l1 + l2) / 2
+                    b0 = bias_of[ver(gid)]
+                    agree = (l1 - b0) * (l2 - b0) < 0                    # both orders point the same way once the bias is removed
                     row.update(winner="A" if pref > margin else "B" if pref < -margin else "tie", pref=pref, bias=bias,
-                               comment=f"pref {pref:+.3f} (a better > 0), position bias {bias:+.3f}; words: {v1} / {v2}")
+                               agree=agree, decisive=agree and abs(pref) > margin,
+                               comment=f"pref {pref:+.3f} (log-odds, a better > 0), position bias {bias:+.3f}; words: {v1} / {v2}")
                 else:
                     row.update(winner=w1 if w1 == w2 else "tie",
                                comment=f"1={a}: {v1}; 1={b}: {v2}" + ("" if w1 == w2 else " (orders disagree)"))
@@ -261,7 +278,7 @@ def main():
     p.add_argument("--layout", choices=LAYOUTS, default="separate")
     p.add_argument("--score", choices=SCORES, default="words")
     p.add_argument("--reason", action="store_true", help="a short comparison before the verdict")
-    p.add_argument("--margin", type=float, default=0.1, help="--score probs: |pref| up to this -> equal")
+    p.add_argument("--margin", type=float, default=0.25, help="--score probs: |pref| (log-odds) up to this -> equal")
     p.add_argument("--scale", type=int, default=2, help="integer upscaling of the panels before they go to the model")
     p.add_argument("--concurrency", type=int, default=1, help="parallel requests (llama-server -np slots)")
     p.add_argument("--no-grammar", action="store_true", help="do not constrain the reply")

@@ -53,7 +53,7 @@ The UI runs the judge in the background and only reads the result files, so it a
 | `--layout` | `separate` (default) | two images, "Prediction 1" and "Prediction 2" |
 | | `pair` | one image, A (left) and B (right): no multi-image order effect; left / right is still swapped by the second order |
 | `--score` | `words` (default) | the verdict word per order; both orders agree -> that verdict, else equal |
-| | `probs` | the probabilities of better / worse / equal per order (logprobs at the verdict token); pref = ((P1(better) - P1(worse)) - (P2(better) - P2(worse))) / 2 > 0: a is better; a constant position bias cancels; \|pref\| <= `--margin` (0.1) -> equal |
+| | `probs` | the probabilities of better / worse / equal per order (logprobs at the verdict token) as log-odds L = ln P(better) - ln P(worse) of the first one (log-odds keep differences when P(better) saturates near 1 in both orders); pref = (L1 - L2) / 2 > 0: a is better; a constant position bias cancels; \|pref\| <= `--margin` (0.25) -> equal. "1st better" in the UI stays the raw, uncorrected answer; "orders agree" is measured after removing the data version's mean L (chance: 50 %) |
 | `--reason` | off / on | one or two sentences on the differences, then `Verdict: ` and the name of the better one (`A` / `B`, or `1` / `2`) or `equal`; stored as better / worse / equal about the first one. (A bare `better` after a comparison came out for whichever one the reasoning favoured.) |
 
 What the UI shows to judge a setup: "1st better" vs "worse" over the single calls (equal shares: no position bias),

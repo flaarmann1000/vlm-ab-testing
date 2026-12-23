@@ -77,7 +77,7 @@ with st.sidebar:
                                                  "equal per order, pref = difference between the orders (position bias cancels)")
     c = st.columns(2)
     reason = c[0].toggle("reason first", False, help="one or two sentences on the differences, then 'Verdict: <word>'")
-    margin = c[1].number_input("margin (probs)", 0.0, 1.0, 0.1, 0.05, disabled=score != "probs", help="|pref| up to this -> equal")
+    margin = c[1].number_input("margin (probs)", 0.0, 5.0, 0.25, 0.05, disabled=score != "probs", help="|pref| (log-odds) up to this -> equal")
     grammar = st.toggle("constrain the reply (grammar)", True, help="only better / worse / equal (after the reasoning) can be generated")
     st.caption("a run keeps its settings: other layout / score / reason / scale / prompt -> another run name")
     job = jobs().get((ex.name, run_name))
@@ -141,16 +141,18 @@ def live():
     cs = stats.call_stats(js, sc); ps = stats.pair_stats(votes)
     m = st.columns(8)
     m[0].metric(f"{'A' if lay == 'pair' else '1st'} better", f"{cs['better']:.0%}",
-                help="of all single calls (probs: the most probable word); no position bias: ~ as often as worse")
+                help="of all single calls, uncorrected (probs: the most probable word -- the votes use the order-corrected pref "
+                     "instead); no position bias: ~ as often as worse")
     m[1].metric("worse", f"{cs['worse']:.0%}")
     m[2].metric("equal", f"{cs['equal']:.0%}")
     m[3].metric("invalid", f"{cs['invalid']:.0%}")
-    m[4].metric("orders agree", f"{ps['agree']:.0%}" if ps else "--", help="consistent verdicts in both orders (equal / equal included)")
+    m[4].metric("orders agree", f"{ps['agree']:.0%}" if ps else "--", help="words: consistent verdicts in both orders (equal / equal included); probs: both orders point the same way once the position bias (the mean log-odds of the data version) is removed")
     m[5].metric("agree on a winner", f"{ps['decisive']:.0%}" if ps else "--",
                 help="both orders pick the same prediction: the pairs that say something about quality")
     if ps.get("pref_abs") is not None:
         m[6].metric("mean |pref|", f"{ps['pref_abs']:.2f}", help="probs: how strongly the order-corrected preference points one way")
-        m[7].metric("position bias", f"{ps['bias']:+.2f}", help="probs: mean P(better) - P(worse) of the first one over both orders; cancelled in pref")
+        m[7].metric("position bias", f"{ps['bias']:+.2f}", help="probs: mean log-odds ln P(better) - ln P(worse) of the first one "
+                                                              "over both orders; cancelled in pref")
     else:
         m[6].metric("s / call", f"{cs['seconds']:.1f}")
     bv = stats.by_version(js, votes, lambda gid: ex.groups[gid].data_version, sc)

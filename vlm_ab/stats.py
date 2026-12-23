@@ -47,7 +47,8 @@ def by_version(judgements: list[dict], votes: pd.DataFrame, version_of, score: s
                "equal": float((d["word"] == "equal").mean()), "pairs": n, "orders agree": agree,
                # the orders agree when they give opposite words (a first: better, b first: worse, or the other way round)
                # or both say equal: a judge answering at random with these shares reaches 2 P(better) P(worse) + P(equal)^2
-               "chance": 2 * pb * pw + pe * pe if (pb + pw + pe) else None,
+               # probs: agreement is measured after removing the bias -> a judge without information agrees half the time
+               "chance": 0.5 if score == "probs" else (2 * pb * pw + pe * pe if (pb + pw + pe) else None),
                "± (95 %)": 1.96 * (agree * (1 - agree) / n) ** 0.5 if n else None,
                "agree on a winner": dec}
         if n and v["pref"].notna().any():
