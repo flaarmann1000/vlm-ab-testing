@@ -71,7 +71,7 @@ the pairs that carry information), and with `probs` the mean |pref| and the mean
 data/ab_results/<export>/<run>/run.json            server, model, scale, grammar, prompt hash
 data/ab_results/<export>/<run>/plan.json           the pairs per group
 data/ab_results/<export>/<run>/judgements.jsonl    one line per call: group, first, second, verdict, raw reply, seconds, time
-data/ab_results/<export>/<run>/votes.csv           a, b, winner (A | B | tie), rater, time, comment -> the viewer's import
+data/ab_results/<export>/<run>/votes.csv           a, b, winner (A | B | tie), rater, time, comment, view -> the viewer's import
 ```
 
 A rerun resumes (skips every call in `judgements.jsonl`). A run is tied to its settings: another prompt, scale, model or

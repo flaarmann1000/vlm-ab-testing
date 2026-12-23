@@ -16,7 +16,7 @@ import streamlit as st
 from vlm_ab import stats
 from vlm_ab.client import Server
 from vlm_ab.exports import TESTS, find_exports, load
-from vlm_ab.judge import LAYOUTS, NAMES, PANEL_VIEWS, SCORES, VIEWS, Run, compose, prompts, run_all, settings_of, side_by_side
+from vlm_ab.judge import VOTE_COLS, LAYOUTS, NAMES, PANEL_VIEWS, SCORES, VIEWS, Run, compose, prompts, run_all, settings_of, side_by_side
 
 st.set_page_config(page_title="VLM A/B judge", layout="wide")
 
@@ -193,7 +193,7 @@ def live():
             t["p better / worse / equal"] = t["probs"].map(lambda p: f"{p['better']:.2f} / {p['worse']:.2f} / {p['equal']:.2f}" if isinstance(p, dict) else "")
         st.dataframe(t[[c_ for c_ in ("time", "data version", "view", "1", "2", "verdict", "p better / worse / equal", "raw", "seconds") if c_ in t]],
                      hide_index=True, width="stretch", height=420)
-    st.download_button("votes.csv (for the viewer's import)", votes[["a", "b", "winner", "rater", "time", "comment"]].to_csv(index=False),
+    st.download_button("votes.csv (for the viewer's import)", votes[VOTE_COLS].to_csv(index=False),
                        f"{ex.name}_{run_name}_votes.csv", "text/csv", disabled=not len(votes))
 
 

@@ -23,7 +23,8 @@ Options (all part of a run's settings: another combination needs another --run):
     data/ab_results/<export>/<run>/plan.json         the pairs per group (growing N keeps the pairs judged so far);
                                                      --views one: [a, b, view]
     data/ab_results/<export>/<run>/judgements.jsonl  one line per call: pair, order, verdict, probabilities, raw reply, seconds
-    data/ab_results/<export>/<run>/votes.csv         combined votes in the viewer's import format (a, b, winner, rater, time, comment)
+    data/ab_results/<export>/<run>/votes.csv         combined votes in the viewer's import format (a, b, winner, rater, time, comment,
+                                                     view: all | xy | xz | yz -> per-view Elo columns in the viewer)
 
 Resumable: a rerun skips every (pair, order) already in judgements.jsonl.
 
@@ -56,6 +57,7 @@ NAMES = {"separate": ("Prediction 1", "Prediction 2"), "pair": ("A (left)", "B (
 LABELS = {"separate": ("1", "2"), "pair": ("A", "B")}               # --reason: the verdict names the better one
 WINNER = {"better": "A", "worse": "B", "equal": "tie"}             # verdict of the order a-b -> viewer winner
 FLIP = {"A": "B", "B": "A", "tie": "tie"}
+VOTE_COLS = ["a", "b", "winner", "rater", "time", "comment", "view"]   # votes.csv: the viewer's import format
 
 
 def prompts(layout: str = "separate", reason: bool = False, panels: str = "alpha", view: str = "all") -> tuple[str, str]:
@@ -266,7 +268,7 @@ class Run:
 
     def write_votes(self, rater: str) -> Path:
         p = self.dir / "votes.csv"
-        self.votes(rater=rater)[["a", "b", "winner", "rater", "time", "comment"]].to_csv(p, index=False)
+        self.votes(rater=rater)[VOTE_COLS].to_csv(p, index=False)
         return p
 
 
