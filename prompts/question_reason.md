@@ -1,1 +1,1 @@
-Compare {first} with {second}. In one or two sentences on a single line, name the main differences in vessel quality. Then, on a new line, write "Verdict: " followed by the name of the better prediction, {first_label} or {second_label}, or equal if neither is better.
+Compare {first} with {second}. In one or two sentences on a single line, name the main differences in vessel quality. Then, on a new line, write "Verdict: " followed by the better prediction, {first_label} or {second_label}, or equal if neither is clearly better.

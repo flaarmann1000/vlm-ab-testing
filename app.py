@@ -16,7 +16,8 @@ import streamlit as st
 from vlm_ab import stats
 from vlm_ab.client import Server
 from vlm_ab.exports import TESTS, find_exports, load
-from vlm_ab.judge import VOTE_COLS, LAYOUTS, NAMES, PANEL_VIEWS, SCORES, VIEWS, Run, compose, prompts, run_all, settings_of, side_by_side
+from vlm_ab.judge import (VOTE_COLS, LAYOUTS, NAMES, PANEL_VIEWS, PROBS_READER, SCORES, VIEWS, Run, compose, prompts, run_all,
+                          settings_of, side_by_side, view_set_of)
 
 st.set_page_config(page_title="VLM A/B judge", layout="wide")
 
@@ -26,7 +27,7 @@ def jobs() -> dict:
     return {}                                                        # (export, run) -> job dict (thread, stop, error, ...)
 
 
-def start(ex, run_name, url, n, scale, conc, grammar, rater, layout, score, reason, margin, views):
+def start(ex, run_name, url, n, scale, conc, grammar, rater, layout, score, reason, margin, views, view_set):
     key = (ex.name, run_name)
     job = jobs().get(key)
     if job and job["thread"].is_alive():
@@ -34,7 +35,7 @@ def start(ex, run_name, url, n, scale, conc, grammar, rater, layout, score, reas
     server = Server(url, grammar=grammar)
     props = server.check()                                           # raises: shown below
     run = Run(ex, run_name)
-    plan = run.prepare(n, settings_of(server, props, scale, layout, score, reason, margin, ex.panels, views))
+    plan = run.prepare(n, settings_of(server, props, scale, layout, score, reason, margin, ex.panels, views, view_set))
     todo = run.tasks(plan)
     job = dict(stop=threading.Event(), error=None, done=0, todo=len(todo), rater=rater)
 
@@ -73,15 +74,22 @@ with st.sidebar:
     rater = c[1].text_input("rater", "qwen3-vl-8b")
     c = st.columns(2)
     layout = c[0].selectbox("layout", LAYOUTS, help="separate: two images (Prediction 1, 2); pair: one image A (left) | B (right)")
-    score = c[1].selectbox("score", SCORES, help="words: the verdict word per order; probs: the probabilities of better / worse / "
-                                                 "equal per order, pref = difference between the orders (position bias cancels)")
+    score = c[1].selectbox("score", SCORES, help="words: the answer per order; probs: the probabilities of the answers (the first "
+                                                 "one, the second one, equal) per order, pref = difference between the orders "
+                                                 "(position bias cancels)")
     c = st.columns(2)
     reason = c[0].toggle("reason first", False, help="one or two sentences on the differences, then 'Verdict: <word>'")
     margin = c[1].number_input("margin (probs)", 0.0, 5.0, 0.25, 0.05, disabled=score != "probs", help="|pref| (log-odds) up to this -> equal")
-    views = st.selectbox("views", VIEWS, format_func=lambda v: {"all": "all three, stacked", "one": "one per pair (xy / xz / yz evenly)"}.get(v, f"always {v}"),
-                         help="what each comparison shows: the three projections of a prediction stacked, or a single one -- "
-                              "one per pair: the same view in both orders, the views spread evenly over the pairs")
-    grammar = st.toggle("constrain the reply (grammar)", True, help="only better / worse / equal (after the reasoning) can be generated")
+    c = st.columns(2)
+    views = c[0].selectbox("views", VIEWS, format_func=lambda v: {"all": "stacked", "one": "one per pair"}.get(v, f"always {v}"),
+                           help="what each comparison shows: the projections of the view set stacked, or a single one -- "
+                                "one per pair: the same view in both orders, the views of the set spread evenly over the pairs")
+    view_set = c[1].multiselect("view set", PANEL_VIEWS, default=list(PANEL_VIEWS), disabled=views in PANEL_VIEWS,
+                                help="the projections used with 'stacked' / 'one per pair' (xz, the scan-x side view, carried "
+                                     "the least information so far)")
+    view_set = list(PANEL_VIEWS) if views in PANEL_VIEWS or not view_set else view_set
+    grammar = st.toggle("constrain the reply (grammar)", True, help="only the name of the better prediction or equal (after "
+                                                                    "the reasoning) can be generated")
     st.caption("a run keeps its settings: other layout / score / reason / views / scale / prompt -> another run name")
     job = jobs().get((ex.name, run_name))
     running = bool(job and job["thread"].is_alive())
@@ -89,7 +97,8 @@ with st.sidebar:
     c = st.columns(2)
     if c[0].button("start", type="primary", disabled=running, width="stretch"):
         try:
-            start(ex, run_name, url, int(n), int(scale), int(conc), grammar, rater, layout, score, reason, float(margin), views); st.rerun()
+            start(ex, run_name, url, int(n), int(scale), int(conc), grammar, rater, layout, score, reason, float(margin), views,
+                  view_set); st.rerun()
         except Exception as e:                                       # connection, settings mismatch: say so
             st.error(f"{type(e).__name__}: {e}")
     if c[1].button("stop", disabled=not running, width="stretch", help="ends after the requests in flight"):
@@ -101,11 +110,17 @@ with st.sidebar:
         except Exception as e:
             st.error(f"{type(e).__name__}: {e}")
     with st.expander("prompt"):
-        pv = "xy" if views == "one" else views
+        pv = view_set[0] if views == "one" else views
         if views == "one":
-            st.caption("one per pair: the view sentence changes with the pair's view (shown: xy)")
-        s_, q_ = prompts(layout, reason, ex.panels, pv)
+            st.caption(f"one per pair: the view sentence changes with the pair's view (shown: {pv})")
+        s_, q_ = prompts(layout, reason, ex.panels, pv, view_set)
         st.text(s_ + "\n\n" + q_)
+
+
+@st.cache_data(max_entries=32, show_spinner=False)
+def ranking_check(export: str, run: str, n_votes: int, _votes: pd.DataFrame) -> dict:
+    """stats.split_half, recomputed only when the number of votes changes (the live view reruns every 2 s)."""
+    return stats.split_half(_votes, ex.label)
 
 
 # ------------------------------------------------------------------------------------------------- live view
@@ -129,8 +144,13 @@ def live():
     rs = run.settings() or {}
     lay, sc, vw = rs.get("layout", "separate"), rs.get("score", "words"), rs.get("views", "all")
     first_name = NAMES[lay][0]
-    st.caption(f"settings: layout {lay} · score {sc} · views {vw} · reason {'on' if rs.get('reason') else 'off'} · upscale {rs.get('scale')}"
+    st.caption(f"settings: layout {lay} · score {sc} · views {vw}" + (f" ({', '.join(view_set_of(rs))})" if vw in ("all", "one") else "")
+               + f" · reason {'on' if rs.get('reason') else 'off'} · upscale {rs.get('scale')}"
                + (f" · margin {rs.get('margin')}" if sc == "probs" else "") + f" · model {rs.get('model')}")
+    if sc == "probs" and rs.get("probs_reader") != PROBS_READER:
+        st.warning("this probs run was made before the fix of how the probabilities are read ('worse' = 'w' + 'orse' was "
+                   "dropped, so P(worse) is mostly missing): its probabilities, pref, position bias and order agreement are not "
+                   "valid -- rerun it under another run name")
     last = js[-1]; g = ex.groups[last["group"]]
     pr = last.get("probs")
     lv = last.get("view", "all")
@@ -138,7 +158,8 @@ def live():
                 + (f" · p(better / worse / equal) {pr['better']:.2f} / {pr['worse']:.2f} / {pr['equal']:.2f} (mass {pr['mass']:.2f})" if pr else "")
                 + f" · {last['seconds']:.1f} s")
     st.caption(f"1st = {ex.label(last['first'])} · 2nd = {ex.label(last['second'])} · raw: {last['raw']}")
-    i1, i2 = compose(g.images[last["first"]], 1, view=lv), compose(g.images[last["second"]], 1, view=lv)
+    vset = view_set_of(rs)
+    i1, i2 = (compose(g.images[last[k]], 1, view=lv, view_set=vset) for k in ("first", "second"))
     if lay == "pair":                                                # what the model sees
         st.image(side_by_side(i1, i2), width="stretch")
     else:
@@ -146,23 +167,27 @@ def live():
         c[0].image(i1, caption="Prediction 1", width="stretch"); c[1].image(i2, caption="Prediction 2", width="stretch")
     votes = run.votes(js, rater=rater)
     cs = stats.call_stats(js, sc); ps = stats.pair_stats(votes)
-    m = st.columns(8)
+    m = st.columns(9)
     m[0].metric(f"{'A' if lay == 'pair' else '1st'} better", f"{cs['better']:.0%}",
                 help="of all single calls, uncorrected (probs: the most probable word -- the votes use the order-corrected pref "
                      "instead); no position bias: ~ as often as worse")
     m[1].metric("worse", f"{cs['worse']:.0%}")
-    m[2].metric("equal", f"{cs['equal']:.0%}")
+    m[2].metric("equal", f"{cs['equal']:.0%}", help="of all single calls: 'equal' was the answer (probs: the most probable one). "
+                                                     "The model rarely says it; the ties of the votes are in 'tie votes'")
     m[3].metric("invalid", f"{cs['invalid']:.0%}")
     m[4].metric("orders agree", f"{ps['agree']:.0%}" if ps else "--", help="words: consistent verdicts in both orders (equal / equal included); probs: both orders point the same way once the position bias (the mean log-odds of the data version) is removed")
     m[5].metric("agree on a winner", f"{ps['decisive']:.0%}" if ps else "--",
                 help="both orders pick the same prediction: the pairs that say something about quality")
+    m[6].metric("tie votes", f"{ps['ties']:.0%}" if ps else "--",
+                help="of the pairs: the combined vote is a tie -- words: the orders disagree or both say equal; probs: |pref| "
+                     "up to the margin")
     if ps.get("pref_abs") is not None:
-        m[6].metric("mean |pref|", f"{ps['pref_abs']:.2f}", help="probs: how strongly the order-corrected preference points one way")
-        m[7].metric("position bias", f"{ps['bias']:+.2f}", help="probs: mean log-odds ln P(better) - ln P(worse) of the first one "
+        m[7].metric("mean |pref|", f"{ps['pref_abs']:.2f}", help="probs: how strongly the order-corrected preference points one way")
+        m[8].metric("position bias", f"{ps['bias']:+.2f}", help="probs: mean log-odds ln P(better) - ln P(worse) of the first one "
                                                               "over both orders; cancelled in pref")
     else:
-        m[6].metric("s / call", f"{cs['seconds']:.1f}")
-    pct = ("1st better", "equal", "orders agree", "chance", "± (95 %)", "agree on a winner")
+        m[7].metric("s / call", f"{cs['seconds']:.1f}")
+    pct = ("1st better", "equal", "orders agree", "chance", "± (95 %)", "agree on a winner", "tie votes")
     bv = stats.by_version(js, votes, lambda gid: ex.groups[gid].data_version, sc)
     if len(bv):
         st.markdown("**per data version** · orders agree well above *chance* (a judge answering at random with the same "
@@ -177,6 +202,22 @@ def live():
             st.dataframe(bw.style.format({**{c_: "{:.0%}" for c_ in pct if c_ in bw}, **{c_: "{:+.2f}" if c_ == "position bias" else "{:.2f}"
                                                                                        for c_ in ("mean |pref|", "position bias") if c_ in bw}},
                                          na_rep="--"), hide_index=True, width="stretch")
+    sh = ranking_check(ex.name, run_name, len(votes), votes)
+    st.markdown("**ranking check** · split the pairs at random into two halves (within every group), rank the models in each "
+                "half (Bradley-Terry) and compare the two rankings (Spearman); repeated over 50 random splits")
+    if sh:
+        m = st.columns(4)
+        m[0].metric("halves agree (Spearman)", f"{sh['r_half']:.2f} ± {sh['r_half_sd']:.2f}",
+                    help="rank correlation of the two half rankings: 0 = no reproducible ranking, 1 = the same ranking")
+        m[1].metric("reliability, all votes", f"{sh['reliability']:.2f}",
+                    help="Spearman-Brown: the expected correlation of this ranking with the ranking of another run of the "
+                         "same size (2 r / (1 + r))")
+        m[2].metric("models ranked", f"{sh['models']}", help="by model name with the key, else by item id")
+        m[3].metric(f"pairs for {sh['target']:.1f}", f"~{sh['pairs_for_target']}" if sh["pairs_for_target"] else "--",
+                    help="about how many pairs this ranking would need for that reliability (Spearman-Brown "
+                         "extrapolation; rough when the reliability is low, and the plan is capped at all pairs of a group)")
+    else:
+        st.caption("too few pairs judged in both orders")
     c = st.columns([2, 3])
     with c[0]:
         st.markdown("**standings** (combined votes" + (", by model)" if ex.key else ", by item id: add the key for model names)"))

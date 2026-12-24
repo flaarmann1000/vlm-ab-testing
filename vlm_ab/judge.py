@@ -1,23 +1,24 @@
 """Automated A/B judging of a saftview A/B export with a vision LLM on llama-server.
 
 Per group (data version x sample) N pairs of items are drawn, balanced so every item appears about equally often; every
-pair is judged in both orders (first = a, then first = b). The judge says better / worse / equal for the first one.
+pair is judged in both orders (first = a, then first = b). The judge names the better one (A / B, or 1 / 2) or says
+equal; stored as better / worse / equal about the first one.
 
 Options (all part of a run's settings: another combination needs another --run):
   --layout separate   two images, "Prediction 1" and "Prediction 2"
            pair       one image, A (left) | B (right): no multi-image order effect, left / right is still swapped
-  --score  words      the verdict word per order; both orders agree -> that verdict, else equal
-           probs      the model's probabilities of better / worse / equal per order (logprobs), as log-odds
+  --score  words      the answer per order; both orders agree -> that verdict, else equal
+           probs      the model's probabilities of the answers per order (logprobs), as better / worse / equal of the
+                      first one, as log-odds
                       L = ln P(better) - ln P(worse) of the first one (log-odds: a saturated P(better) ~ 0.99 in both
                       orders still keeps the differences); pref = (L1 - L2) / 2 (> 0: a is better): a constant position
                       bias cancels; |pref| <= --margin -> equal. The orders agree when both lie on the same side of the
                       data version's mean L (the position bias), i.e. after removing it
-  --views  all        every prediction as its three projections stacked (xy above xz above yz)
-           one        one projection per pair (the same in both orders), the views spread evenly over the pairs
+  --views  all        every prediction as the projections of the view set stacked (xy above xz above yz)
+           one        one projection per pair (the same in both orders), the views of the set spread evenly over the pairs
            xy|xz|yz   always this projection
-  --reason            one or two sentences on the differences first, then "Verdict: " and the name of the better one
-                      (A / B, or 1 / 2) or equal -- after a comparison, a bare "better" came out for whichever one the
-                      reasoning favoured; stored as better / worse / equal about the first one like the other modes
+  --view-set xy,yz    the projections all stacks / one spreads over; default xy,xz,yz
+  --reason            one or two sentences on the differences first, then "Verdict: " and the answer
 
     data/ab_results/<export>/<run>/run.json          the settings of the run
     data/ab_results/<export>/<run>/plan.json         the pairs per group (growing N keeps the pairs judged so far);
@@ -57,17 +58,41 @@ NAMES = {"separate": ("Prediction 1", "Prediction 2"), "pair": ("A (left)", "B (
 LABELS = {"separate": ("1", "2"), "pair": ("A", "B")}               # --reason: the verdict names the better one
 WINNER = {"better": "A", "worse": "B", "equal": "tie"}             # verdict of the order a-b -> viewer winner
 FLIP = {"A": "B", "B": "A", "tie": "tie"}
+# --score probs: how the answer probabilities are read from the top candidates. 1 (runs without the key): a single-letter
+# first token was dropped -- Qwen3 splits 'worse' into 'w' + 'orse', so P(worse) was lost and these runs are not valid;
+# 2: every candidate that is a prefix of exactly one answer counts, and the candidates are stored ('top')
+PROBS_READER = 2
 VOTE_COLS = ["a", "b", "winner", "rater", "time", "comment", "view"]   # votes.csv: the viewer's import format
 
 
-def prompts(layout: str = "separate", reason: bool = False, panels: str = "alpha", view: str = "all") -> tuple[str, str]:
-    """(system, question) with the layout's, the view's (all | xy | xz | yz) and the panels' (alpha | mip) description and
-    the names of the two predictions filled in."""
+def check_view_set(view_set) -> tuple[str, ...]:
+    """The projections a run uses (stacked with --views all, spread over the pairs with --views one), in the order
+    xy, xz, yz; at least one."""
+    vs = tuple(v for v in PANEL_VIEWS if v in set(view_set))
+    if not vs or set(view_set) - set(PANEL_VIEWS):
+        raise ValueError(f"view set {list(view_set)!r}: one or more of {', '.join(PANEL_VIEWS)}")
+    return vs
+
+
+def view_set_of(settings: dict) -> tuple[str, ...]:
+    return tuple(settings.get("view_set") or PANEL_VIEWS)              # (runs from before the option: all three)
+
+
+def prompts(layout: str = "separate", reason: bool = False, panels: str = "alpha", view: str = "all",
+            view_set=PANEL_VIEWS) -> tuple[str, str]:
+    """(system, question) with the layout's, the views' and the panels' (alpha | mip) description and the names of the
+    two predictions filled in. view: all (the projections of view_set stacked) | xy | xz | yz."""
     if view not in ("all",) + PANEL_VIEWS:
         raise ValueError(f"view {view!r}: one of all, {', '.join(PANEL_VIEWS)}")
     rd = lambda n: (PROMPTS / n).read_text(encoding="utf-8").strip()
     first, second = NAMES[layout]
-    views = rd(f"views_{view}.md") + (" Rows side by side show the same view." if layout == "pair" and view == "all" else "")
+    shown = check_view_set(view_set) if view == "all" else (view,)
+    if len(shown) == 1:
+        views = rd("views_one.md").replace("{view}", rd(f"view_{shown[0]}.md"))
+    else:
+        views = rd("views_stack.md").replace("{count}", {2: "two", 3: "three"}[len(shown)])
+        views = views.replace("{views}", ", then ".join(rd(f"view_{v}.md") for v in shown))
+        views += " Rows side by side show the same view." if layout == "pair" else ""
     system = rd("system.md").replace("{layout}", rd(f"layout_{layout}.md").replace("{views}", views))
     system = system.replace("{panels}", rd(f"panels_{panels}.md"))
     question = rd("question_reason.md" if reason else "question.md").replace("{first}", first).replace("{second}", second)
@@ -76,10 +101,11 @@ def prompts(layout: str = "separate", reason: bool = False, panels: str = "alpha
 
 
 # ------------------------------------------------------------------------------------------------- images
-def compose(paths: dict[str, Path], scale: int = 2, gap: int = 6, view: str = "all") -> Image.Image:
-    """One prediction: the top view (xy) above the two side views (xz, yz), or (view) only that one, scaled up by an
-    integer factor (nearest: no smoothing of thin vessels); the vision encoder sees small panels as few tokens."""
-    ims = [Image.open(paths[v]).convert("RGB") for v in (PANEL_VIEWS if view == "all" else (view,))]
+def compose(paths: dict[str, Path], scale: int = 2, gap: int = 6, view: str = "all", view_set=PANEL_VIEWS) -> Image.Image:
+    """One prediction: the projections of view_set stacked (top view xy above the side views xz, yz), or (view) only that
+    one, scaled up by an integer factor (nearest: no smoothing of thin vessels); the vision encoder sees small panels as
+    few tokens."""
+    ims = [Image.open(paths[v]).convert("RGB") for v in (check_view_set(view_set) if view == "all" else (view,))]
     if scale != 1:
         ims = [im.resize((im.width * scale, im.height * scale), Image.NEAREST) for im in ims]
     w = max(im.width for im in ims); h = sum(im.height for im in ims) + gap * (len(ims) - 1)
@@ -128,14 +154,14 @@ def plan_pairs(items: list[str], n: int, have: list[list[str]], rng: random.Rand
     return pairs
 
 
-def assign_views(pairs: list[list[str]], rng: random.Random) -> list[list[str]]:
-    """--views one: every pair without a view gets the view used least so far in the group (ties at random)."""
-    cnt = {v: sum(len(p) == 3 and p[2] == v for p in pairs) for v in PANEL_VIEWS}
+def assign_views(pairs: list[list[str]], rng: random.Random, view_set=PANEL_VIEWS) -> list[list[str]]:
+    """--views one: every pair without a view gets the view of view_set used least so far in the group (ties at random)."""
+    cnt = {v: sum(len(p) == 3 and p[2] == v for p in pairs) for v in check_view_set(view_set)}
     out = []
     for p in pairs:
         if len(p) == 2:
             low = min(cnt.values())
-            v = rng.choice([x for x in PANEL_VIEWS if cnt[x] == low]); cnt[v] += 1
+            v = rng.choice([x for x in cnt if cnt[x] == low]); cnt[v] += 1
             p = [p[0], p[1], v]
         out.append(p)
     return out
@@ -206,7 +232,7 @@ class Run:
         for gid, g in self.export.groups.items():
             plan[gid] = plan_pairs(g.items, n, plan.get(gid, []), random.Random(f"{seed}:{gid}"))
             if settings.get("views", "all") == "one":
-                plan[gid] = assign_views(plan[gid], random.Random(f"{seed}:{gid}:views:{len(plan[gid])}"))
+                plan[gid] = assign_views(plan[gid], random.Random(f"{seed}:{gid}:views:{len(plan[gid])}"), view_set_of(settings))
         json.dump(plan, open(self.dir / "plan.json", "w", encoding="utf-8"), indent=1)
         return plan
 
@@ -273,16 +299,23 @@ class Run:
 
 
 def settings_of(server: Server, props: dict, scale: int, layout: str, score: str, reason: bool, margin: float,
-                panels: str, views: str = "all") -> dict:
+                panels: str, views: str = "all", view_set=PANEL_VIEWS) -> dict:
+    """The settings of a run (run.json). view_set: the projections --views all stacks / --views one spreads over (not
+    with a fixed view)."""
     if layout not in LAYOUTS or score not in SCORES or views not in VIEWS:
         raise ValueError(f"layout {layout!r} / score {score!r} / views {views!r}: one of {LAYOUTS} / {SCORES} / {VIEWS}")
-    texts = [prompts(layout, reason, panels, v) for v in ((views,) if views != "one" else PANEL_VIEWS)]
+    vs = check_view_set(view_set)
+    if views in PANEL_VIEWS and vs != PANEL_VIEWS:
+        raise ValueError(f"views {views!r} is one fixed projection: a view set only goes with views all or one")
+    texts = [prompts(layout, reason, panels, v, vs) for v in ((views,) if views != "one" else vs)]
     system, question = "\n---\n".join(t[0] for t in texts), texts[0][1]
     model = props.get("model_path") or (props.get("default_generation_settings") or {}).get("model") or "?"
     return dict(server=server.url, model=Path(str(model)).name, scale=scale, grammar=server.grammar, layout=layout,
                 score=score, reason=reason, margin=margin if score == "probs" else None,
+                **(dict(probs_reader=PROBS_READER) if score == "probs" else {}),
                 prompt=hashlib.sha1((system + "\n---\n" + question).encode()).hexdigest()[:12],
-                **({} if views == "all" else dict(views=views)))       # (runs from before the option: all)
+                **({} if views == "all" else dict(views=views)),       # (runs from before the option: all)
+                **({} if vs == PANEL_VIEWS else dict(view_set=list(vs))))   # (all three: as before the option)
 
 
 def run_all(run: Run, server: Server, tasks, stop: threading.Event | None = None, concurrency: int = 1, on_result=None) -> int:
@@ -291,7 +324,8 @@ def run_all(run: Run, server: Server, tasks, stop: threading.Event | None = None
     if s is None:
         raise ValueError(f"{run.dir}: no run.json -- Run.prepare first")
     ex = run.export
-    texts = {v: prompts(s["layout"], s["reason"], ex.panels, v) for v in ("all",) + PANEL_VIEWS}
+    vs = view_set_of(s)
+    texts = {v: prompts(s["layout"], s["reason"], ex.panels, v, vs) for v in ("all",) + PANEL_VIEWS}
 
     def one(t):
         if stop is not None and stop.is_set():
@@ -299,7 +333,7 @@ def run_all(run: Run, server: Server, tasks, stop: threading.Event | None = None
         gid, first, second, view = t
         g = ex.groups[gid]
         system, question = texts[view]
-        im1, im2 = (compose(g.images[x], s["scale"], view=view) for x in (first, second))
+        im1, im2 = (compose(g.images[x], s["scale"], view=view, view_set=vs) for x in (first, second))
         r = server.ask(system, parts_of(s["layout"], im1, im2, question),
                        reason=s["reason"], probs=s["score"] == "probs", labels=LABELS[s["layout"]])
         rec = dict(group=gid, first=first, second=second, view=view, **r, time=time.strftime("%Y-%m-%dT%H:%M:%S"))
@@ -325,6 +359,8 @@ def main():
     p.add_argument("--score", choices=SCORES, default="words")
     p.add_argument("--views", choices=VIEWS, default="all", help="all three projections stacked, one per pair (evenly "
                                                                  "spread), or always xy / xz / yz")
+    p.add_argument("--view-set", default="xy,xz,yz", help="the projections --views all stacks / --views one spreads "
+                                                          "over, e.g. xy,yz")
     p.add_argument("--reason", action="store_true", help="a short comparison before the verdict")
     p.add_argument("--margin", type=float, default=0.25, help="--score probs: |pref| (log-odds) up to this -> equal")
     p.add_argument("--scale", type=int, default=2, help="integer upscaling of the panels before they go to the model")
@@ -337,7 +373,7 @@ def main():
     server = Server(a.server, grammar=not a.no_grammar)
     props = server.check()
     run = Run(ex, a.run)
-    plan = run.prepare(a.pairs_per_group, settings_of(server, props, a.scale, a.layout, a.score, a.reason, a.margin, ex.panels, a.views), a.seed)
+    plan = run.prepare(a.pairs_per_group, settings_of(server, props, a.scale, a.layout, a.score, a.reason, a.margin, ex.panels, a.views, a.view_set.split(",")), a.seed)
     todo = run.tasks(plan)
     n_pairs = sum(len(v) for v in plan.values())
     print(f"{ex.name}: {len(ex.groups)} groups, {n_pairs} pairs, {2 * n_pairs - len(todo)} of {2 * n_pairs} calls done, "

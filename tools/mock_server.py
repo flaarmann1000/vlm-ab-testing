@@ -1,7 +1,8 @@
 """A stand-in for llama-server to test the pipeline without a model: /health, /props, /v1/chat/completions. It checks
 the request like the real server would need it (decodable images) and answers a random verdict with a built-in position
 bias (the first prediction is called worse more often), in the requested form: one word or reasoning + "Verdict: <word>"
-(when the grammar asks for it), with OpenAI-style logprobs / top_logprobs when asked.
+(when the grammar asks for it): the name of the better prediction (A / B or 1 / 2) or equal, with OpenAI-style
+logprobs / top_logprobs when asked.
 
     python tools/mock_server.py --port 8090 [--delay 0.3]
 """
@@ -50,12 +51,19 @@ def make_handler(delay: float):
             word = max(p, key=p.get)
             gr = body.get("grammar") or ""
             reason = "Verdict" in gr
-            # reason: the grammar's names of the two predictions ("A" / "B" or "1" / "2") stand for better / worse
-            names = dict(zip(WORDS, ("A", "B", "equal") if '"A"' in gr else ("1", "2", "equal"))) if reason else dict(zip(WORDS, WORDS))
-            pieces = (["The left one has more fragmented vessels.", "\n", "Verdict", ":", " "] if reason else []) + [names[word]]
+            # the answer names the better prediction: "A" / "B" (layout pair) or "1" / "2" (layout separate), or equal --
+            # from the grammar, without one from the question ("Prediction 1" in the text: separate)
+            text = " ".join(x.get("text", "") for x in body["messages"][-1]["content"])
+            sep = '"1"' in gr if gr else "Prediction 1" in text
+            names = dict(zip(WORDS, ("1", "2", "equal") if sep else ("A", "B", "equal")))
+            # one token each, as in Qwen3; the probabilities also list a lowercase variant and an unrelated token
+            head = ["The left one has more fragmented vessels.", "\n", "Verdict", ":", " "] if reason else []
+            pieces = head + [names[word]]
             toks = [dict(token=t, logprob=0.0, top_logprobs=[]) for t in pieces]
-            toks[-1] = dict(token=names[word], logprob=math.log(p[word]),
-                            top_logprobs=[dict(token=names[w], logprob=math.log(p[w])) for w in WORDS] + [dict(token="The", logprob=-9.0)])
+            toks[len(head)] = dict(token=names[word], logprob=math.log(p[word]),
+                                   top_logprobs=[dict(token=names[w], logprob=math.log(p[w] * 0.9)) for w in WORDS]
+                                   + [dict(token=names[w].lower() if w != "equal" else "Equal", logprob=math.log(p[w] * 0.1)) for w in WORDS]
+                                   + [dict(token="The", logprob=-9.0)])
             msg = {"role": "assistant", "content": "".join(pieces)}
             ch = {"message": msg, **({"logprobs": {"content": toks}} if body.get("logprobs") else {})}
             self._send(200, {"choices": [ch]})
